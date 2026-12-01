@@ -6,7 +6,7 @@ ENV PORT $PORT
 WORKDIR /usr/src/cornelius-codes
 COPY . .
 
-RUN cargo install --path .
+RUN cargo install --locked --path .
 
 EXPOSE $PORT
 ENTRYPOINT ["cornelius-codes"]
