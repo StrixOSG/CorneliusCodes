@@ -14,8 +14,8 @@ this repo. Read this before changing the snake's logic.
   dans-battlesnake, all day breakfast, Winter CMS. Priorities: **Standard (4-snake)
   and duels**. Royale and Constrictor don't matter for it; the owner doesn't want
   ladder-only optimisation unless it comes naturally.
-- Live version: **`4619d79`** (pushed 20:14 UTC: `d009e65` + 5-turn threat window for any
-  searched opponent in multi-snake). Head `top-hat`, tail
+- Live version: **`d009e65` search** (re-deployed ~20:55 UTC by reverting `4619d79`; see item 0
+  of "Most promising next work"). Head `top-hat`, tail
   `coffee` (IDs verified on arena.battlesnake.com/customizations).
 
 ## Architecture (all in this repo)
@@ -225,10 +225,16 @@ of the corner in `c7c04a35` T34/T36). Whether those survive needs the arena.
 
 ## Most promising next work
 
-0. **Shipped `4619d79`** (5-turn threat window for any searched opponent, multi-snake).
-   Snork 4-snake on the Mac, 200 ms, seeds 77+303: 7/20 wins (avg place 2.45) vs 5/20
-   (2.60) for `d009e65`. Live check after deploy: replies median ~180 ms, max 361 ms,
-   no errors. Next windows to try are listed in item 1.
+0. **Shipped `4619d79`, then reverted it before the tournament** (5-turn threat window for
+   any searched opponent, multi-snake). Arena: 43-32 vs `d009e65` (bots); snork 4-snake on
+   the Mac, 200 ms, seeds 77+303: 7/20 wins (avg place 2.45) vs 5/20 (2.60). **Live it won
+   3/11 4-snake games (2/7 with Winter CMS) vs 16/30 (5/6 with Winter CMS) for `d009e65`.**
+   Replays of 3 losses: both versions see the forced loss on the same turn, positions
+   were already ~-200 25 turns earlier; the new one searches 1-3 plies shallower and in
+   `f56b5bf5` no longer sees an opponent-trap the old one valued at +1,500. Lesson: bot
+   arena wins don't transfer to the real field; check live results against the actual
+   opponents (more snork-like opponents needed locally). Retest with a bigger live
+   sample, or a narrower rule (e.g. only opponents near Cornelius).
 
 1. **The opponent window in multi-snake** (see above). Horizon 6 was rejected at the
    old speed (it cost too much depth); with 3.3x speed it may now pay. Results of
