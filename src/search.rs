@@ -37,6 +37,15 @@ const MAX_ACTIVE_WHEN_CLOSE: usize = 3;
 /// opponents all playing perfectly against Cornelius is too pessimistic: it
 /// makes every contested food look deadly, so Cornelius never eats.
 const ADVERSARIAL_TURNS_MULTI: u32 = 2;
+/// Opponents at least as long as Cornelius can win a head-to-head, and strong
+/// ones hunt shorter snakes into corners over several turns. They are assumed
+/// to play against Cornelius for this many turns instead. Arena results:
+/// against three strong open-source snakes (snork) in standard, wins went from
+/// 3/20 to 8/20; against the earlier version in the same games, 46/80 to 31/80.
+/// But in royale the shallower search it causes lost badly (11/40 against
+/// 27/40), and still leaned worse when switched off once hazards appeared, so
+/// it never applies in royale or on boards with hazards.
+const THREAT_TURNS_MULTI: u32 = 4;
 
 // Position scores. Territory is roughly one point per square.
 /// Cornelius has less room than their length: probably trapped.
@@ -242,6 +251,9 @@ struct Searcher<'a> {
     active: Vec<usize>,
     /// Turns from now after which every opponent moves by `passive_move`.
     adversarial_turns: u32,
+    /// Turns from now for which opponents at least as long as Cornelius
+    /// still play against them (see `THREAT_TURNS_MULTI`).
+    threat_turns: u32,
     opponents_at_root: usize,
     deadline: Instant,
     nodes: u64,
@@ -271,6 +283,11 @@ impl<'a> Searcher<'a> {
                 ADVERSARIAL_TURNS_MULTI
             } else {
                 u32::MAX
+            },
+            threat_turns: if ctx.any_hazards || ctx.rules.royale {
+                0
+            } else {
+                THREAT_TURNS_MULTI
             },
             opponents_at_root,
             active: opponents,
@@ -391,9 +408,20 @@ impl<'a> Searcher<'a> {
         let ctx = self.ctx;
         let mut moves = vec![Dir::Up; st.snakes.len()];
         moves[0] = mine;
-        let adversarial = ply < self.adversarial_turns;
+        // Which opponents play against Cornelius at this depth: searched ones,
+        // for the first turns, and for longer if they could win a head-to-head.
+        let my_len = st.snakes[0].len();
+        let adversarial: Vec<bool> = (0..st.snakes.len())
+            .map(|k| {
+                k > 0
+                    && st.snakes[k].alive
+                    && self.active.contains(&k)
+                    && (ply < self.adversarial_turns
+                        || (ply < self.threat_turns && st.snakes[k].len() >= my_len))
+            })
+            .collect();
         for k in 1..st.snakes.len() {
-            if st.snakes[k].alive && !(adversarial && self.active.contains(&k)) {
+            if st.snakes[k].alive && !adversarial[k] {
                 moves[k] = passive_move(ctx, st, blocked, k);
             }
         }
@@ -405,7 +433,7 @@ impl<'a> Searcher<'a> {
         let my_target = ctx.step(st.snakes[0].head(), mine);
         let mut options: Vec<(usize, Vec<Dir>)> = Vec::with_capacity(self.active.len());
         for &k in &self.active {
-            if !adversarial || !st.snakes[k].alive {
+            if !adversarial[k] {
                 continue;
             }
             let mut list: Vec<Dir> = Dir::ALL
@@ -948,6 +976,7 @@ mod tests {
                 wrapped: false,
                 constrictor: false,
                 hazard_damage: 14,
+                royale: false,
             },
             &[],
         )

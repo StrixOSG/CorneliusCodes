@@ -465,6 +465,7 @@ fn play(index: usize, seed: u64, mode: &str, seats: Vec<Player>, trace: bool) ->
         wrapped: false,
         constrictor: false,
         hazard_damage: HAZARD_DAMAGE,
+        royale,
     };
     let game = Game {
         id: format!("arena-{}-{}", seed, index),

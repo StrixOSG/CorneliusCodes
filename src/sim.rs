@@ -59,6 +59,8 @@ pub struct Rules {
     pub constrictor: bool,
     /// Health lost per turn for each hazard on a square.
     pub hazard_damage: i32,
+    /// Royale: a hazard border closes in during the game.
+    pub royale: bool,
 }
 
 impl Rules {
@@ -79,6 +81,7 @@ impl Rules {
             wrapped: name.contains("wrapped"),
             constrictor: name.contains("constrictor"),
             hazard_damage,
+            royale: name.contains("royale"),
         }
     }
 }
@@ -439,6 +442,7 @@ mod tests {
                 wrapped: false,
                 constrictor: false,
                 hazard_damage: 14,
+                royale: false,
             },
             &[],
         )

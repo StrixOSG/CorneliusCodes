@@ -696,6 +696,9 @@ mod tests {
         let rules = Rules::from_game(&game("standard"));
         assert!(!rules.wrapped);
         assert!(!rules.constrictor);
+        assert!(!rules.royale);
+
+        assert!(Rules::from_game(&game("royale")).royale);
     }
 
     #[test]

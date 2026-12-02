@@ -84,6 +84,7 @@ fn main() {
                 wrapped: false,
                 constrictor: false,
                 hazard_damage: 14,
+                royale: false,
             },
             &p.hazards,
         );
@@ -145,6 +146,7 @@ fn main() {
                 wrapped: false,
                 constrictor: false,
                 hazard_damage: 14,
+                royale: false,
             },
             &p.hazards,
         );
