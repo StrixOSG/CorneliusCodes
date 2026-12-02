@@ -71,8 +71,8 @@ pub fn get_info() -> Json<Value> {
         "apiversion": "1",
         "author": "strixos",
         "color": "#f5bf42",
-        "head": "silly",
-        "tail": "mlh-gene",
+        "head": "top-hat",
+        "tail": "coffee",
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }

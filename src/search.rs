@@ -44,7 +44,8 @@ const ADVERSARIAL_TURNS_MULTI: u32 = 2;
 /// 3/20 to 8/20; against the earlier version in the same games, 46/80 to 31/80.
 /// But in royale the shallower search it causes lost badly (11/40 against
 /// 27/40), and still leaned worse when switched off once hazards appeared, so
-/// it never applies in royale or on boards with hazards.
+/// it never applies in royale or on boards with hazards. Six turns was worse:
+/// 1/12 wins against snork where four turns won 4/12 on the same seeds.
 const THREAT_TURNS_MULTI: u32 = 4;
 
 // Position scores. Territory is roughly one point per square.
@@ -56,6 +57,27 @@ const STARVING: f64 = -40_000.0;
 const OPPONENT_TRAPPED: f64 = 1_500.0;
 /// An opponent has been eliminated.
 const KILL: f64 = 300.0;
+
+/// Whether to count squares a snake can wait for as a body moves away, in its
+/// room (`fill`) and in the territory race: only in royale. Arena results
+/// against the previous version in the same games (a same-version
+/// calibration gave 15-18 and 40-36, so these differences are real):
+/// royale 23-14 with it; standard 29-47 (room only 29-47, territory only
+/// 31-45); duels even, 31-28.
+fn wait_for_bodies(ctx: &Ctx) -> bool {
+    ctx.rules.royale
+}
+
+/// Best-reply search (Schadd & Winands, 2011) with several searched
+/// opponents: each turn, only the one opponent whose reply hurts Cornelius
+/// most answers against them, while the others make their predicted moves.
+/// Paranoid search instead lets every searched opponent gang up at once,
+/// which is costly (up to 27 replies a turn instead of 9) and too timid.
+/// Off: in standard it won 30 games to 41 for the paranoid version.
+const BEST_REPLY: bool = false;
+/// Marks a remembered best reply as (snake, move) rather than one move per
+/// searched opponent.
+const BEST_REPLY_TAG: u8 = 0x80;
 
 pub struct Outcome {
     pub best: Dir,
@@ -450,13 +472,17 @@ impl<'a> Searcher<'a> {
                 });
             }
             let o = options.len();
-            if refutation != NONE && o < 4 {
+            if refutation != NONE && refutation & BEST_REPLY_TAG == 0 && o < 4 {
                 let wanted = (refutation >> (2 * o)) & 3;
                 if let Some(at) = list.iter().position(|&d| d as u8 == wanted) {
                     list[..=at].rotate_right(1);
                 }
             }
             options.push((k, list));
+        }
+
+        if BEST_REPLY && options.len() > 1 {
+            return self.best_reply(st, key, blocked, mine, moves, options, refutation, depth, ply, alpha, beta);
         }
 
         let mut choice = vec![0usize; options.len()];
@@ -503,6 +529,70 @@ impl<'a> Searcher<'a> {
         if !options.is_empty() {
             self.remember(key, |r| r.refutation[mine as usize] = worst_reply);
         }
+        worst
+    }
+
+    /// The opponents' answer to `mine` by best-reply search: every searched
+    /// opponent tries each of its `options` in turn while all the others make
+    /// their predicted moves; the reply worst for Cornelius counts.
+    #[allow(clippy::too_many_arguments)]
+    fn best_reply(
+        &mut self,
+        st: &State,
+        key: u64,
+        blocked: &CellSet,
+        mine: Dir,
+        mut moves: Vec<Dir>,
+        mut options: Vec<(usize, Vec<Dir>)>,
+        refutation: u8,
+        depth: u32,
+        ply: u32,
+        alpha: f64,
+        mut beta: f64,
+    ) -> f64 {
+        let ctx = self.ctx;
+        for &(k, _) in &options {
+            moves[k] = passive_move(ctx, st, blocked, k);
+        }
+        // Last iteration's most damaging reply first.
+        if refutation != NONE && refutation & BEST_REPLY_TAG != 0 {
+            let snake = ((refutation >> 2) & 0x1f) as usize;
+            let dir = refutation & 3;
+            if let Some(o) = options.iter().position(|&(k, _)| k == snake) {
+                options[..=o].rotate_right(1);
+                let list = &mut options[0].1;
+                if let Some(at) = list.iter().position(|&d| d as u8 == dir) {
+                    list[..=at].rotate_right(1);
+                }
+            }
+        }
+
+        let mut worst = f64::INFINITY;
+        let mut worst_reply = NONE;
+        'replies: for (k, list) in &options {
+            let predicted = moves[*k];
+            for &d in list {
+                moves[*k] = d;
+                let mut child = st.clone();
+                child.step(ctx, &moves);
+                let v = self.max_node(&child, depth - 1, ply + 1, alpha, beta);
+                if self.aborted {
+                    return 0.0;
+                }
+                if v < worst {
+                    worst = v;
+                    worst_reply = BEST_REPLY_TAG | ((*k as u8 & 0x1f) << 2) | d as u8;
+                    if worst < beta {
+                        beta = worst;
+                    }
+                    if worst <= alpha {
+                        break 'replies;
+                    }
+                }
+            }
+            moves[*k] = predicted;
+        }
+        self.remember(key, |r| r.refutation[mine as usize] = worst_reply);
         worst
     }
 
@@ -634,6 +724,12 @@ pub struct Scratch {
     territory: Vec<f64>,
     /// Per snake: turns to the nearest food it reaches first.
     territory_food: Vec<Option<u16>>,
+    /// Per snake: squares owned so far in `territory`.
+    owned: Vec<usize>,
+    /// `fill`: squares found covered by a body, by the turn they empty.
+    waiting: std::collections::BinaryHeap<std::cmp::Reverse<(u16, Cell)>>,
+    /// `territory`: the same, with the snake that found them.
+    waiting_claims: std::collections::BinaryHeap<std::cmp::Reverse<(u16, Cell, i8)>>,
 }
 
 impl Scratch {
@@ -653,14 +749,17 @@ impl Scratch {
             heap: std::collections::BinaryHeap::with_capacity(cells),
             territory: Vec::new(),
             territory_food: Vec::new(),
+            owned: Vec::new(),
+            waiting: std::collections::BinaryHeap::with_capacity(cells),
+            waiting_claims: std::collections::BinaryHeap::with_capacity(cells),
         }
     }
 }
 
-/// Scores a position from Cornelius's side. Cornelius is alive.
-pub fn evaluate(ctx: &Ctx, st: &State, opponents_at_root: usize, scratch: &mut Scratch) -> f64 {
-    // When each square will be empty: body segment `i` of a snake of length
-    // `n` is gone after `n - i` moves; constrictor bodies never leave.
+/// Fills in when each square will be empty and where the food is. Body
+/// segment `i` of a snake of length `n` is gone after `n - i` moves;
+/// constrictor bodies never leave.
+fn prepare(ctx: &Ctx, st: &State, scratch: &mut Scratch) {
     scratch.free_at.iter_mut().for_each(|f| *f = 0);
     for snake in st.snakes.iter().filter(|s| s.alive) {
         let n = snake.len();
@@ -680,6 +779,11 @@ pub fn evaluate(ctx: &Ctx, st: &State, opponents_at_root: usize, scratch: &mut S
     for &f in &st.food {
         scratch.food.insert(f);
     }
+}
+
+/// Scores a position from Cornelius's side. Cornelius is alive.
+pub fn evaluate(ctx: &Ctx, st: &State, opponents_at_root: usize, scratch: &mut Scratch) -> f64 {
+    prepare(ctx, st, scratch);
 
     let me = &st.snakes[0];
     let my_len = me.len() as i32;
@@ -781,11 +885,32 @@ pub fn evaluate(ctx: &Ctx, st: &State, opponents_at_root: usize, scratch: &mut S
 
 /// All snakes race outward at once. A square reached first by one snake
 /// belongs to it; squares reached at the same time go to the longer snake, or
-/// to nobody if they are the same length. Fills `scratch.territory` and
+/// to nobody if they are the same length. A square still covered by a body
+/// when a snake reaches it is claimed once it empties, if that snake owns
+/// enough room to spend the turns until then. Fills `scratch.territory` and
 /// `scratch.territory_food`.
 fn territory(ctx: &Ctx, st: &State, scratch: &mut Scratch) {
     const UNCLAIMED: i8 = -1;
     const CONTESTED: i8 = -2;
+
+    /// Snake `k` reaches square `i` this turn.
+    fn propose(st: &State, i: usize, k: i8, claim: &mut [i8], tied: &mut [bool], touched: &mut Vec<Cell>) {
+        let current = claim[i];
+        if current == UNCLAIMED {
+            claim[i] = k;
+            tied[i] = false;
+            touched.push(i as Cell);
+        } else if current != k {
+            let mine = st.snakes[k as usize].len();
+            let theirs = st.snakes[current as usize].len();
+            if mine > theirs {
+                claim[i] = k;
+                tied[i] = false;
+            } else if mine == theirs {
+                tied[i] = true;
+            }
+        }
+    }
 
     let Scratch {
         free_at,
@@ -797,16 +922,21 @@ fn territory(ctx: &Ctx, st: &State, scratch: &mut Scratch) {
         frontier,
         territory,
         territory_food,
+        owned,
+        waiting_claims,
         ..
     } = scratch;
     owner.iter_mut().for_each(|o| *o = UNCLAIMED);
     claim.iter_mut().for_each(|c| *c = UNCLAIMED);
     touched.clear();
     frontier.clear();
+    waiting_claims.clear();
     territory.clear();
     territory.resize(st.snakes.len(), 0.0);
     territory_food.clear();
     territory_food.resize(st.snakes.len(), None);
+    owned.clear();
+    owned.resize(st.snakes.len(), 0);
 
     for (k, snake) in st.snakes.iter().enumerate() {
         if snake.alive {
@@ -816,30 +946,37 @@ fn territory(ctx: &Ctx, st: &State, scratch: &mut Scratch) {
     }
 
     let mut turn = 0u16;
-    while !frontier.is_empty() {
+    while !frontier.is_empty() || !waiting_claims.is_empty() {
         turn += 1;
+        if turn as usize > ctx.cells() + 2 {
+            break;
+        }
         for &c in frontier.iter() {
             let k = owner[c as usize];
             for next in ctx.neighbours(c) {
                 let i = next as usize;
-                if owner[i] != UNCLAIMED || free_at[i] > turn {
+                if owner[i] != UNCLAIMED {
                     continue;
                 }
-                let current = claim[i];
-                if current == UNCLAIMED {
-                    claim[i] = k;
-                    tied[i] = false;
-                    touched.push(next);
-                } else if current != k {
-                    let mine = st.snakes[k as usize].len();
-                    let theirs = st.snakes[current as usize].len();
-                    if mine > theirs {
-                        claim[i] = k;
-                        tied[i] = false;
-                    } else if mine == theirs {
-                        tied[i] = true;
+                if free_at[i] > turn {
+                    // Covered now: this snake may claim it once it empties.
+                    if wait_for_bodies(ctx) {
+                        waiting_claims.push(std::cmp::Reverse((free_at[i], next, k)));
                     }
+                    continue;
                 }
+                propose(st, i, k, claim, tied, touched);
+            }
+        }
+        // Squares emptying this turn, next to a snake with room to wait.
+        while let Some(&std::cmp::Reverse((free, c, k))) = waiting_claims.peek() {
+            if free > turn {
+                break;
+            }
+            waiting_claims.pop();
+            let i = c as usize;
+            if owner[i] == UNCLAIMED && owned[k as usize] + 1 >= free as usize {
+                propose(st, i, k, claim, tied, touched);
             }
         }
 
@@ -853,6 +990,7 @@ fn territory(ctx: &Ctx, st: &State, scratch: &mut Scratch) {
                 owner[i] = k;
                 frontier.push(c);
                 let k = k as usize;
+                owned[k] += 1;
                 territory[k] += if ctx.hazard(c) > 0 { 0.25 } else { 1.0 };
                 if territory_food[k].is_none() && food.has(c) {
                     territory_food[k] = Some(turn);
@@ -918,14 +1056,20 @@ struct Fill {
 }
 
 /// Squares snake `k` can reach, counting body segments as gone once they have
-/// had time to move away. Stops early once `cap` squares are found.
+/// had time to move away. A square still covered when it is first reached
+/// counts once it empties, if the snake has found enough room to spend the
+/// turns until then (a body that retracts opens up what lies behind it).
+/// Stops early once `cap` squares are found.
 fn fill(ctx: &Ctx, st: &State, k: usize, scratch: &mut Scratch, cap: usize) -> Fill {
+    use std::cmp::Reverse;
+
     let Scratch {
         free_at,
         food,
         seen,
         stamp,
         queue,
+        waiting,
         ..
     } = scratch;
     *stamp = stamp.wrapping_add(1);
@@ -935,6 +1079,7 @@ fn fill(ctx: &Ctx, st: &State, k: usize, scratch: &mut Scratch, cap: usize) -> F
     }
     let stamp = *stamp;
     queue.clear();
+    waiting.clear();
     let head = st.snakes[k].head();
     seen[head as usize] = stamp;
     queue.push_back((head, 0u16));
@@ -942,24 +1087,53 @@ fn fill(ctx: &Ctx, st: &State, k: usize, scratch: &mut Scratch, cap: usize) -> F
         space: 1,
         food: None,
     };
-    while let Some((cell, turn)) = queue.pop_front() {
-        for next in ctx.neighbours(cell) {
-            let i = next as usize;
-            if seen[i] == stamp || free_at[i] > turn + 1 {
+    loop {
+        while let Some((cell, turn)) = queue.pop_front() {
+            for next in ctx.neighbours(cell) {
+                let i = next as usize;
+                if seen[i] == stamp {
+                    continue;
+                }
+                if free_at[i] > turn + 1 {
+                    if wait_for_bodies(ctx) {
+                        waiting.push(Reverse((free_at[i], next)));
+                    }
+                    continue;
+                }
+                seen[i] = stamp;
+                result.space += 1;
+                if result.food.is_none() && food.has(next) {
+                    result.food = Some(turn + 1);
+                }
+                if result.space >= cap {
+                    return result;
+                }
+                queue.push_back((next, turn + 1));
+            }
+        }
+        // Everything reachable now is found. The square that empties soonest
+        // next to it is reachable too if there is room to wait for it.
+        let mut opened = false;
+        while let Some(Reverse((free, cell))) = waiting.pop() {
+            if seen[cell as usize] == stamp {
                 continue;
             }
-            seen[i] = stamp;
-            result.space += 1;
-            if result.food.is_none() && food.has(next) {
-                result.food = Some(turn + 1);
+            if result.space < free as usize {
+                break;
             }
+            seen[cell as usize] = stamp;
+            result.space += 1;
             if result.space >= cap {
                 return result;
             }
-            queue.push_back((next, turn + 1));
+            queue.push_back((cell, free));
+            opened = true;
+            break;
+        }
+        if !opened {
+            return result;
         }
     }
-    result
 }
 
 #[cfg(test)]
@@ -991,6 +1165,90 @@ mod tests {
             health,
             alive: true,
         }
+    }
+
+    /// A board of any shape with royale rules (and no hazards yet).
+    fn board_ctx(width: i32, height: i32) -> Ctx {
+        Ctx::new(
+            width,
+            height,
+            Rules {
+                wrapped: false,
+                constrictor: false,
+                hazard_damage: 14,
+                royale: true,
+            },
+            &[],
+        )
+    }
+
+    /// The split board of `counts_room_behind_a_body_that_moves_away`.
+    fn split_board(c: &Ctx) -> State {
+        State {
+            snakes: vec![
+                snake(c, &[(0, 1), (0, 0), (1, 0)], 100),
+                snake(
+                    c,
+                    &[(4, 0), (3, 0), (3, 1), (3, 2), (4, 2), (5, 2), (6, 2), (6, 1), (6, 0)],
+                    100,
+                ),
+            ],
+            food: vec![],
+        }
+    }
+
+    #[test]
+    fn standard_keeps_counting_room_as_before() {
+        // Waiting for bodies to move away tested worse in standard, so there
+        // only the 9 squares reachable now count.
+        let c = Ctx::new(
+            7,
+            3,
+            Rules {
+                wrapped: false,
+                constrictor: false,
+                hazard_damage: 14,
+                royale: false,
+            },
+            &[],
+        );
+        assert_eq!(room(&c, &split_board(&c)), 9);
+    }
+
+    /// The room snake 0 has, as the evaluation counts it.
+    fn room(ctx: &Ctx, st: &State) -> usize {
+        let mut scratch = Scratch::new(ctx.cells());
+        prepare(ctx, st, &mut scratch);
+        fill(ctx, st, 0, &mut scratch, usize::MAX).space
+    }
+
+    #[test]
+    fn counts_room_behind_a_body_that_moves_away() {
+        // A 7x3 board split down x = 3 by the other snake's body. Those
+        // segments are near its head, so they only empty after 6-8 turns, long
+        // after Cornelius first reaches them. Cornelius has the 9 squares on
+        // the left, enough to wait, so the right side counts too (royale).
+        let c = board_ctx(7, 3);
+        assert_eq!(room(&c, &split_board(&c)), 21);
+    }
+
+    #[test]
+    fn does_not_count_room_it_cannot_wait_for() {
+        // Cornelius has 3 squares in the left column. The body beside them
+        // only empties after 5-7 turns: too long to wait in 3 squares.
+        let c = board_ctx(4, 3);
+        let st = State {
+            snakes: vec![
+                snake(&c, &[(0, 1), (0, 0)], 100),
+                snake(
+                    &c,
+                    &[(2, 0), (1, 0), (1, 1), (1, 2), (2, 2), (3, 2), (3, 1), (3, 0)],
+                    100,
+                ),
+            ],
+            food: vec![],
+        };
+        assert_eq!(room(&c, &st), 3);
     }
 
     fn best(ctx: &Ctx, st: &State) -> Dir {
