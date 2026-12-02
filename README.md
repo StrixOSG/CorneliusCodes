@@ -17,9 +17,60 @@ For example, rather than saying "We need to fix the bug where they don't go to `
 * [Rocket](https://rocket.rs)
 * [Docker](https://www.docker.com")
 
+## How Cornelius thinks
+
+Each turn Cornelius imagines the next several turns ([src/search.rs](src/search.rs)),
+using a copy of the game rules ([src/sim.rs](src/sim.rs)). They assume the nearest
+one or two opponents will answer with whatever is worst for Cornelius, and search one
+turn deeper at a time until their time is up. Positions at the end of each imagined
+line are scored on territory (squares Cornelius reaches before anyone else), length
+compared with the longest opponent, room to live, food and hazards.
+
+Safety always comes first: a move that loses against the opponents' best replies
+scores below any move that doesn't, however much food or territory it wins. Length
+only tips the balance between safe moves. Behind or level, Cornelius values food
+highly; more than two segments ahead, they mostly stop eating and play for space.
+
+Cornelius thinks for the game's timeout minus 200 ms (300 ms of a 500 ms turn),
+leaving room for the network. Set `CORNELIUS_RESERVE_MS` to keep back more or less.
+
 ## Running Tests
 
 Cornelius's test suite can be run with `cargo test`.
+
+## Local arena
+
+`examples/arena/` plays full games on your machine and reports each player's win
+rate, placement and how it was eliminated. Use it to check that a change helps
+before it goes live:
+
+```bash
+cargo run --release --example arena -- --mode duel --games 200
+cargo run --release --example arena -- --mode standard --lineup search,greedy,greedy,greedy
+cargo run --release --example arena -- --mode standard --lineup search,pool,pool,pool
+cargo run --release --example arena -- --mode royale --budget 100 --threads 8
+```
+
+Players:
+
+* `search`: the look-ahead Cornelius the server runs.
+* `greedy`: the earlier one-move-ahead Cornelius.
+* `random`, `hungry`, `bully`, `spacey`, `tailchaser`, `straight`, `edger`: opponents
+  with their own styles (see `examples/arena/bots.rs`).
+* `pool`: a different opponent each game, drawn from `--pool` (all of the above by default).
+* `http://localhost:8000`: any Battlesnake server, called the way the real engine calls it.
+  Run someone else's snake locally and point the arena at it.
+
+`--budget` is how long `search` thinks per move (default 60 ms, shorter than a real
+game so batches finish quickly); `search@150` gives one player its own budget.
+Keep `--threads` at or below half your CPU cores, or moves run over their budget.
+`--trace` prints the board each time `search` is eliminated.
+
+## Benchmark
+
+`cargo run --release --example bench` searches fixed positions to a fixed depth and
+reports positions per second, then how deep each gets in a 300 ms turn. When making
+the search faster, the chosen moves and best scores must stay the same.
 
 ## Running in container
 

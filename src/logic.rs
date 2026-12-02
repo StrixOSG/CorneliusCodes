@@ -1,8 +1,13 @@
 //! Cornelius's brain.
 //!
-//! Every turn Cornelius tries each of the four moves and scores the position it
-//! leads to. A move that certainly kills them scores `DEATH`; every other move
-//! is scored on:
+//! Every turn Cornelius looks several turns ahead with [`crate::search`],
+//! using most of the game's time budget. If that can't produce a move (every
+//! move is certainly fatal), they fall back to the one-move-ahead scoring below,
+//! [`greedy_move`], which is also the baseline the local arena measures against.
+//!
+//! The one-move-ahead scoring tries each of the four moves and scores the
+//! position it leads to. A move that certainly kills them scores `DEATH`; every
+//! other move is scored on:
 //!
 //! * **Head-to-heads**: a square an equal or longer snake could also move into
 //!   is very dangerous; one a shorter snake could move into is a chance to kill.
@@ -16,11 +21,23 @@
 //!   and only food Cornelius can reach before anyone else counts fully.
 //! * **Hazards**: hazard sauce costs health, so it costs more when health is low.
 
+use std::env;
+use std::time::{Duration, Instant};
+
 use log::info;
 use rocket::serde::json::Json;
 use serde_json::{json, Value};
 
+use crate::search;
+use crate::sim::{Ctx, Rules, State};
 use crate::{Battlesnake, Board, Coord, Game};
+
+/// Time kept back from the game's timeout for the network round trip and
+/// for the server being busy, in milliseconds. Override with
+/// `CORNELIUS_RESERVE_MS`.
+const DEFAULT_RESERVE_MS: u64 = 200;
+/// Never think for less than this, however short the timeout.
+const MIN_BUDGET_MS: u64 = 20;
 
 const MOVES: [(&str, i32, i32); 4] = [
     ("up", 0, 1),
@@ -65,7 +82,63 @@ pub fn end(game: &Game, _turn: &u32, _board: &Board, _me: &Battlesnake) {
     info!("{} END", game.id);
 }
 
+/// How long to think this turn: the game's timeout minus a reserve.
+pub fn move_budget(timeout_ms: u32) -> Duration {
+    let reserve = env::var("CORNELIUS_RESERVE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RESERVE_MS);
+    let timeout = if timeout_ms == 0 { 500 } else { timeout_ms as u64 };
+    Duration::from_millis(timeout.saturating_sub(reserve).max(MIN_BUDGET_MS))
+}
+
 pub fn get_move(game: &Game, turn: &u32, board: &Board, me: &Battlesnake) -> &'static str {
+    get_move_within(game, turn, board, me, move_budget(game.timeout))
+}
+
+/// Chooses a move by looking ahead for at most `budget`.
+pub fn get_move_within(
+    game: &Game,
+    turn: &u32,
+    board: &Board,
+    me: &Battlesnake,
+    budget: Duration,
+) -> &'static str {
+    let started = Instant::now();
+    let rules = Rules::from_game(game);
+    let ctx = Ctx::new(board.width, board.height, rules, &board.hazards);
+    let outcome = State::from_board(&ctx, board, &me.id)
+        .and_then(|state| search::search(&ctx, &state, budget));
+
+    match outcome {
+        Some(outcome) => {
+            let scores: Vec<String> = outcome
+                .scores
+                .iter()
+                .map(|(d, s)| format!("{}={:.0}", d.name(), s))
+                .collect();
+            info!(
+                "{} T{} MOVE {} depth={} nodes={} {}ms ({})",
+                game.id,
+                turn,
+                outcome.best.name(),
+                outcome.depth,
+                outcome.nodes,
+                started.elapsed().as_millis(),
+                scores.join(" ")
+            );
+            outcome.best.name()
+        }
+        None => {
+            let chosen = greedy_move(game, turn, board, me);
+            info!("{} T{} MOVE {} (no safe move; one-move fallback)", game.id, turn, chosen);
+            chosen
+        }
+    }
+}
+
+/// Chooses a move by looking one move ahead.
+pub fn greedy_move(game: &Game, turn: &u32, board: &Board, me: &Battlesnake) -> &'static str {
     let rules = Rules::from_game(game);
     let analysis = Analysis::new(rules, board, me);
 
@@ -83,41 +156,8 @@ pub fn get_move(game: &Game, turn: &u32, board: &Board, me: &Battlesnake) -> &'s
         }
     }
 
-    info!("{} T{} MOVE {} ({})", game.id, turn, best, scores.join(" "));
+    log::debug!("{} T{} GREEDY {} ({})", game.id, turn, best, scores.join(" "));
     best
-}
-
-/// The parts of the ruleset that change how Cornelius should play.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Rules {
-    /// The board edges connect to each other instead of being walls.
-    wrapped: bool,
-    /// Snakes grow every turn, so tails never move out of the way.
-    constrictor: bool,
-    /// Health lost per turn for each hazard on a square.
-    hazard_damage: i32,
-}
-
-impl Rules {
-    fn from_game(game: &Game) -> Rules {
-        let name = game
-            .ruleset
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("standard");
-        let hazard_damage = game
-            .ruleset
-            .get("settings")
-            .and_then(|settings| settings.get("hazardDamagePerTurn"))
-            .and_then(Value::as_i64)
-            .unwrap_or(14) as i32;
-
-        Rules {
-            wrapped: name.contains("wrapped"),
-            constrictor: name.contains("constrictor"),
-            hazard_damage,
-        }
-    }
 }
 
 struct Grid {
@@ -562,9 +602,85 @@ mod tests {
         }
     }
 
+    /// The one-move-ahead choice.
     fn choose(mode: &str, board: &Board) -> &'static str {
         let me = board.snakes[0].clone();
-        get_move(&game(mode), &1, board, &me)
+        greedy_move(&game(mode), &1, board, &me)
+    }
+
+    /// The look-ahead choice, as the server makes it.
+    fn search_choice(mode: &str, board: &Board) -> &'static str {
+        let me = board.snakes[0].clone();
+        get_move_within(&game(mode), &1, board, &me, Duration::from_millis(100))
+    }
+
+    /// The scenarios the one-move-ahead scoring passes, played by the search.
+    #[test]
+    fn search_passes_the_same_scenarios() {
+        let b = board(11, vec![snake("me", &[(0, 0), (1, 0), (2, 0)], 100)], &[], &[]);
+        assert_eq!(search_choice("standard", &b), "up");
+
+        let b = board(11, vec![snake("me", &[(5, 5), (5, 6), (5, 7)], 100)], &[], &[]);
+        assert_ne!(search_choice("standard", &b), "up");
+
+        let b = board(2, vec![snake("me", &[(0, 0), (0, 1), (1, 1), (1, 0)], 100)], &[], &[]);
+        assert_eq!(search_choice("standard", &b), "right");
+
+        let b = board(
+            11,
+            vec![
+                snake("me", &[(5, 5), (5, 4), (5, 3)], 10),
+                snake("other", &[(9, 9), (9, 8), (9, 7)], 100),
+            ],
+            &[(2, 5)],
+            &[],
+        );
+        assert_eq!(search_choice("standard", &b), "left");
+
+        let b = board(
+            11,
+            vec![
+                snake("me", &[(2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1)], 100),
+                snake("a", &[(0, 2), (1, 2), (1, 3), (1, 4), (1, 5)], 100),
+                snake("b", &[(2, 0), (3, 0), (4, 0), (5, 0), (6, 0)], 100),
+            ],
+            &[],
+            &[],
+        );
+        assert_eq!(search_choice("standard", &b), "up");
+
+        let b = board(
+            11,
+            vec![
+                snake("me", &[(5, 5), (5, 4), (5, 3)], 20),
+                snake("other", &[(9, 9), (9, 8), (9, 7)], 100),
+            ],
+            &[(5, 9)],
+            &[(4, 5), (5, 6)],
+        );
+        assert_eq!(search_choice("royale", &b), "right");
+
+        for mode in ["standard", "royale"] {
+            let b = board(
+                11,
+                vec![
+                    snake("me", &[(1, 1), (1, 1), (1, 1)], 100),
+                    snake("a", &[(9, 9), (9, 9), (9, 9)], 100),
+                    snake("b", &[(1, 9), (1, 9), (1, 9)], 100),
+                    snake("c", &[(9, 1), (9, 1), (9, 1)], 100),
+                ],
+                &[(5, 5)],
+                &[],
+            );
+            let chosen = search_choice(mode, &b);
+            assert!(chosen == "up" || chosen == "right", "{} chose {}", mode, chosen);
+        }
+    }
+
+    #[test]
+    fn budget_leaves_room_for_the_network() {
+        assert_eq!(move_budget(500), Duration::from_millis(300));
+        assert_eq!(move_budget(100), Duration::from_millis(MIN_BUDGET_MS));
     }
 
     #[test]

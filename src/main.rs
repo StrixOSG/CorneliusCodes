@@ -1,113 +1,13 @@
 #[macro_use]
 extern crate rocket;
 
-use log::info;
+use cornelius_codes::{logic, GameState};
+use log::{info, warn};
 use rocket::fairing::AdHoc;
 use rocket::http::Status;
 use rocket::serde::json::Json;
 use serde_json::{json, Value};
-use rocket::serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::env;
-mod logic;
-
-#[derive(Clone, Deserialize, Serialize, Debug)]
-pub struct Battlesnake {
-    body: Vec<Coord>,
-    head: Coord,
-    health: i32,
-    id: String,
-    latency: String,
-    length: i32,
-    name: String,
-
-    // Used in non-standard game modes
-    shout: Option<String>,
-    squad: Option<String>,
-}
-
-impl Default for Battlesnake {
-    fn default() -> Battlesnake {
-        Self {
-            body: Vec::<Coord>::default(),
-            head: Coord::default(),
-            health: 100,
-            id: "CorneliusCodes".to_string(),
-            latency: String::default(),
-            length: 4,
-            name: "CorneliusCodes".to_string(),
-
-            // Used in non-standard game modes
-            shout: Option::<String>::default(),
-            squad: Option::<String>::default(),
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Default)]
-pub struct Board {
-    food: Vec<Coord>,
-    hazards: Vec<Coord>,
-    height: i32,
-    snakes: Vec<Battlesnake>,
-    width: i32,
-}
-
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize)]
-pub struct Coord {
-    x: i32,
-    y: i32,
-}
-impl PartialEq for Coord {
-    fn eq(&self, other: &Self) -> bool {
-        self.x == other.x && self.y == other.y
-    }
-}
-impl Eq for Coord {}
-impl Coord {
-    pub fn down(&self) -> Coord {
-        Coord {
-            x: self.x,
-            y: self.y - 1,
-        }
-    }
-
-    pub fn left(&self) -> Coord {
-        Coord {
-            x: self.x - 1,
-            y: self.y,
-        }
-    }
-
-    pub fn right(&self) -> Coord {
-        Coord {
-            x: self.x + 1,
-            y: self.y,
-        }
-    }
-
-    pub fn up(&self) -> Coord {
-        Coord {
-            x: self.x,
-            y: self.y + 1,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Default)]
-pub struct Game {
-    id: String,
-    ruleset: HashMap<String, Value>,
-    timeout: u32,
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct GameState {
-    board: Board,
-    game: Game,
-    turn: u32,
-    you: Battlesnake,
-}
 
 #[get("/")]
 fn handle_index() -> Json<Value> {
@@ -127,15 +27,20 @@ fn handle_start(start_req: Json<GameState>) -> Status {
 }
 
 #[post("/move", format = "json", data = "<move_req>")]
-fn handle_move(move_req: Json<GameState>) -> Json<Value> {
-    let chosen = logic::get_move(
-        &move_req.game,
-        &move_req.turn,
-        &move_req.board,
-        &move_req.you,
-    );
+async fn handle_move(move_req: Json<GameState>) -> Json<Value> {
+    let state = move_req.into_inner();
+    // Thinking takes most of the turn's time budget, so it runs on a blocking
+    // thread instead of holding up the server's async workers (and other games).
+    let chosen = rocket::tokio::task::spawn_blocking(move || {
+        logic::get_move(&state.game, &state.turn, &state.board, &state.you)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        warn!("move thread failed: {}", error);
+        "up"
+    });
 
-    return Json(json!({ "move": chosen }));
+    Json(json!({ "move": chosen }))
 }
 
 #[post("/end", format = "json", data = "<end_req>")]
