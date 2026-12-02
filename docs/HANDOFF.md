@@ -14,7 +14,8 @@ this repo. Read this before changing the snake's logic.
   dans-battlesnake, all day breakfast, Winter CMS. Priorities: **Standard (4-snake)
   and duels**. Royale and Constrictor don't matter for it; the owner doesn't want
   ladder-only optimisation unless it comes naturally.
-- Live version: **`d009e65`** (pushed 18:17 UTC; the 3.3x faster search). Head `top-hat`, tail
+- Live version: **`4619d79`** (pushed 20:14 UTC: `d009e65` + 5-turn threat window for any
+  searched opponent in multi-snake). Head `top-hat`, tail
   `coffee` (IDs verified on arena.battlesnake.com/customizations).
 
 ## Architecture (all in this repo)
@@ -180,6 +181,7 @@ their length). Strip them before shipping a winner as constants.
 | Fast search + threat horizon 5 (vs `8b1362b`) | 14-20, 24-15 = **38-35** (fast alone 39-37) | same as fast (only 2+ opponents) | – | no gain; not shipped |
 | Fast search + threat horizon 5 for every searched opponent, any length | vs `8b1362b`: 19-19, 23-16 = **42-35**; vs `d009e65` (node-based): 25-12, 18-20 = **43-32** | unchanged | unchanged | **branch `threat-any-5`, ship after snork check** |
 | Threat horizon 5 for opponents within 4 squares, any length (vs `d009e65`, node-based) | 18-16, 18-21 = 36-37 | unchanged | – | rejected |
+| Opening appetite: in multi-snake standard, appetite ≥3.0 while Cornelius is shorter than 8 (vs `4619d79`, node-based, 3 threads) | 14-24, 17-22 = **31-46** | unchanged | unchanged | rejected; length at turn 50 barely moved (6.9 vs 6.8). Branch `exp-food` |
 
 ## What the live games and analysis showed
 
@@ -223,15 +225,10 @@ of the corner in `c7c04a35` T34/T36). Whether those survive needs the arena.
 
 ## Most promising next work
 
-0. **READY TO SHIP AFTER A SNORK CHECK: branch `threat-any-5` (`798ebb7`, local).** On
-   top of live `d009e65`: searched opponents are adversarial for 5 turns whatever
-   their length (multi-snake only; duels/royale/hazards unchanged). Standard: 42-35 vs
-   `8b1362b` (time-based) and **43-32 vs `d009e65`** (node-based: 25-12, 18-20); A/A
-   18-19. Proximity rule (≤4 squares, 5 turns) was 36-37: rejected. Before pushing,
-   run snork 4-snake (seed 77, 12 games, and seed 303, 8 games) for `d009e65` and for
-   this branch, both at 200 ms (see "Strong external opponents"); ship if it is not
-   worse (`d009e65` reference not yet measured; `8b1362b` got 4/12 and 4/8). To ship:
-   `git checkout main && git merge --ff-only threat-any-5 && git push origin main`.
+0. **Shipped `4619d79`** (5-turn threat window for any searched opponent, multi-snake).
+   Snork 4-snake on the Mac, 200 ms, seeds 77+303: 7/20 wins (avg place 2.45) vs 5/20
+   (2.60) for `d009e65`. Live check after deploy: replies median ~180 ms, max 361 ms,
+   no errors. Next windows to try are listed in item 1.
 
 1. **The opponent window in multi-snake** (see above). Horizon 6 was rejected at the
    old speed (it cost too much depth); with 3.3x speed it may now pay. Results of
@@ -256,6 +253,24 @@ of the corner in `c7c04a35` T34/T36). Whether those survive needs the arena.
    reach its exit before Cornelius can leave, not just "room < length".
 7. Weight tuning (self-play / Bayesian, like snork's `hpo/`) with large samples
    (several hundred games per arm); single 40-game batches are too noisy.
+
+## Session 2026-12-02 evening (Mac)
+
+- Development moved to the owner's Mac (4 performance + 4 efficiency cores, ~2.5 cores of
+  background load). snork is at `../opponents/snork` (`target/release/server`, no `.exe`).
+  Arena threads: **3** for node-based A/B (6 gave 87 baseline timeouts), **2** with snork.
+  Don't compile while a test runs. Build experiments with `CARGO_TARGET_DIR=target/<name>`.
+- Local branches: `experiments` (`d009e65` + `CORNELIUS_NODES` + arena length stats at turns
+  50/100), `exp-threat5` (+ shipped change; baseline server for node-based A/B),
+  `exp-food` (rejected opening appetite, env `CORNELIUS_EARLY_LEN` / `CORNELIUS_EARLY_APPETITE`).
+- Live 4-snake losses since `d009e65`: almost all "self-collision" = sealed in a pocket
+  with safe squares 2-6 turns earlier, and strixcore usually the shortest snake by turn 50.
+  The replay of `81c52a81` shows why: with 1-2 food on the board, every food was tied or
+  near-tied with a longer snake, and the territory tie rule gives it to the longer snake.
+  More appetite didn't help (above); ideas: model food races separately from head-to-head
+  ties, or predict which snake actually goes for each food.
+- Winter CMS (tournament entrant) beat strixcore twice after the deploy; `1f53048d` was a
+  2-snake endgame (25 vs 26) already lost 12 turns before the head-on (space battle).
 
 ## Rules for changes (what the owner expects)
 
