@@ -37,20 +37,16 @@ const MAX_ACTIVE_WHEN_CLOSE: usize = 3;
 /// opponents all playing perfectly against Cornelius is too pessimistic: it
 /// makes every contested food look deadly, so Cornelius never eats.
 const ADVERSARIAL_TURNS_MULTI: u32 = 2;
-/// Searched opponents hunt Cornelius into corners over several turns, so on
-/// boards without hazards they are assumed to play against Cornelius for this
-/// many turns instead. Arena results:
+/// Opponents at least as long as Cornelius can win a head-to-head, and strong
+/// ones hunt shorter snakes into corners over several turns. They are assumed
+/// to play against Cornelius for this many turns instead. Arena results:
 /// against three strong open-source snakes (snork) in standard, wins went from
 /// 3/20 to 8/20; against the earlier version in the same games, 46/80 to 31/80.
 /// But in royale the shallower search it causes lost badly (11/40 against
 /// 27/40), and still leaned worse when switched off once hazards appeared, so
 /// it never applies in royale or on boards with hazards. Six turns was worse:
-/// 1/12 wins against snork where four turns won 4/12 on the same seeds (at the
-/// old, 3.3x slower search speed). Five turns for every searched opponent,
-/// whatever its length, won 43/80 against 32/80 for four turns longer-only in
-/// the same games: trapping a snake in a pocket doesn't need length, only
-/// head-to-heads do, and live losses were seals by shorter snakes.
-const THREAT_TURNS_MULTI: u32 = 5;
+/// 1/12 wins against snork where four turns won 4/12 on the same seeds.
+const THREAT_TURNS_MULTI: u32 = 4;
 
 // Position scores. Territory is roughly one point per square.
 /// Cornelius has less room than their length: probably trapped.
@@ -474,12 +470,13 @@ impl<'a> Searcher<'a> {
         };
         moves[0] = mine;
         // Which opponents play against Cornelius at this depth: searched ones,
-        // for the first turns (longer on boards without hazards).
+        // for the first turns, and for longer if they could win a head-to-head.
+        let my_len = st.snakes[0].len();
         let adversarial = |k: usize| {
             k > 0
                 && st.snakes[k].alive
                 && self.active.contains(&k)
-                && (ply < self.adversarial_turns || ply < self.threat_turns)
+                && (ply < self.adversarial_turns || (ply < self.threat_turns && st.snakes[k].len() >= my_len))
         };
         for k in 1..n {
             if st.snakes[k].alive && !adversarial(k) {
