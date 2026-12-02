@@ -100,6 +100,41 @@ pub struct Ctx {
     pub any_hazards: bool,
     /// For each cell, the cell one step away in each of `Dir::ALL`, or `OFF`.
     steps: Vec<[Cell; 4]>,
+    /// The board as bit masks, for boards small enough (and not wrapped).
+    pub bits: Option<Bits>,
+}
+
+/// A small board (at most 128 squares, edges are walls) as bit masks: bit
+/// `y * width + x` is the square at (x, y). Flood fills on these move a whole
+/// frontier one step at a time instead of one square at a time.
+#[derive(Clone, Copy, Debug)]
+pub struct Bits {
+    width: u32,
+    /// Every square of the board.
+    pub full: u128,
+    /// Squares not in the leftmost column.
+    not_left: u128,
+    /// Squares not in the rightmost column.
+    not_right: u128,
+    /// Squares with at least one hazard.
+    pub hazard: u128,
+}
+
+impl Bits {
+    #[inline]
+    pub fn bit(c: Cell) -> u128 {
+        1u128 << c
+    }
+
+    /// Every square one step from a square in `set`.
+    #[inline]
+    pub fn expand(&self, set: u128) -> u128 {
+        ((set << self.width)
+            | (set >> self.width)
+            | ((set & self.not_left) >> 1)
+            | ((set & self.not_right) << 1))
+            & self.full
+    }
 }
 
 /// No cell: the step leaves the board.
@@ -115,6 +150,7 @@ impl Ctx {
             hazards: vec![0; cells],
             any_hazards: false,
             steps: Vec::with_capacity(cells),
+            bits: None,
         };
         for &h in hazards {
             if let Some(cell) = ctx.cell(h) {
@@ -141,6 +177,30 @@ impl Ctx {
                 }
             }
             ctx.steps.push(row);
+        }
+        if !rules.wrapped && cells > 0 && cells <= 128 && width > 0 {
+            let mut bits = Bits {
+                width: width as u32,
+                full: 0,
+                not_left: 0,
+                not_right: 0,
+                hazard: 0,
+            };
+            for cell in 0..cells {
+                let b = Bits::bit(cell as Cell);
+                let x = cell as i32 % width;
+                bits.full |= b;
+                if x != 0 {
+                    bits.not_left |= b;
+                }
+                if x != width - 1 {
+                    bits.not_right |= b;
+                }
+                if ctx.hazards[cell] > 0 {
+                    bits.hazard |= b;
+                }
+            }
+            ctx.bits = Some(bits);
         }
         ctx
     }
@@ -224,12 +284,30 @@ impl Default for CellSet {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Snake {
     /// Head first.
     pub body: VecDeque<Cell>,
     pub health: i32,
     pub alive: bool,
+}
+
+// Written out so that `clone_from` reuses the body's memory: the search
+// copies positions into the same buffers over and over.
+impl Clone for Snake {
+    fn clone(&self) -> Snake {
+        Snake {
+            body: self.body.clone(),
+            health: self.health,
+            alive: self.alive,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Snake) {
+        self.body.clone_from(&source.body);
+        self.health = source.health;
+        self.alive = source.alive;
+    }
 }
 
 impl Snake {
@@ -260,10 +338,24 @@ impl Snake {
 }
 
 /// One moment of a game. Snake 0 is always Cornelius.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct State {
     pub snakes: Vec<Snake>,
     pub food: Vec<Cell>,
+}
+
+impl Clone for State {
+    fn clone(&self) -> State {
+        State {
+            snakes: self.snakes.clone(),
+            food: self.food.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &State) {
+        self.snakes.clone_from(&source.snakes);
+        self.food.clone_from(&source.food);
+    }
 }
 
 impl State {

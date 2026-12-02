@@ -17,7 +17,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::sim::{Cell, CellSet, Ctx, Dir, State};
+use crate::sim::{Bits, Cell, CellSet, Ctx, Dir, State};
 
 /// Cornelius is eliminated. Later is better, so each turn survived adds `PLY`.
 pub const DEATH: f64 = -1_000_000_000.0;
@@ -211,6 +211,33 @@ pub fn search_limited(ctx: &Ctx, root: &State, budget: Duration, max_depth: u32)
     })
 }
 
+/// A searched opponent's replies to try, in order (at most four).
+#[derive(Clone, Copy)]
+struct Replies {
+    dirs: [Dir; 4],
+    len: u8,
+}
+
+impl Replies {
+    const EMPTY: Replies = Replies {
+        dirs: [Dir::Up; 4],
+        len: 0,
+    };
+
+    fn push(&mut self, d: Dir) {
+        self.dirs[self.len as usize] = d;
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[Dir] {
+        &self.dirs[..self.len as usize]
+    }
+
+    fn as_mut(&mut self) -> &mut [Dir] {
+        &mut self.dirs[..self.len as usize]
+    }
+}
+
 /// Size of the move-ordering memory (a power of two).
 const TABLE_SIZE: usize = 1 << 16;
 /// No move remembered.
@@ -282,6 +309,8 @@ struct Searcher<'a> {
     aborted: bool,
     scratch: Scratch,
     memory: Vec<Remembered>,
+    /// Spare positions to copy children into, reused to save allocating.
+    pool: Vec<State>,
 }
 
 impl<'a> Searcher<'a> {
@@ -318,6 +347,7 @@ impl<'a> Searcher<'a> {
             aborted: false,
             scratch: Scratch::new(ctx.cells()),
             memory: vec![FORGOTTEN; TABLE_SIZE],
+            pool: Vec::new(),
         }
     }
 
@@ -428,22 +458,28 @@ impl<'a> Searcher<'a> {
         mut beta: f64,
     ) -> f64 {
         let ctx = self.ctx;
-        let mut moves = vec![Dir::Up; st.snakes.len()];
+        let n = st.snakes.len();
+        // On the stack for the usual few snakes.
+        let mut moves_inline = [Dir::Up; 8];
+        let mut moves_heap = Vec::new();
+        let moves: &mut [Dir] = if n <= moves_inline.len() {
+            &mut moves_inline[..n]
+        } else {
+            moves_heap.resize(n, Dir::Up);
+            &mut moves_heap
+        };
         moves[0] = mine;
         // Which opponents play against Cornelius at this depth: searched ones,
         // for the first turns, and for longer if they could win a head-to-head.
         let my_len = st.snakes[0].len();
-        let adversarial: Vec<bool> = (0..st.snakes.len())
-            .map(|k| {
-                k > 0
-                    && st.snakes[k].alive
-                    && self.active.contains(&k)
-                    && (ply < self.adversarial_turns
-                        || (ply < self.threat_turns && st.snakes[k].len() >= my_len))
-            })
-            .collect();
-        for k in 1..st.snakes.len() {
-            if st.snakes[k].alive && !adversarial[k] {
+        let adversarial = |k: usize| {
+            k > 0
+                && st.snakes[k].alive
+                && self.active.contains(&k)
+                && (ply < self.adversarial_turns || (ply < self.threat_turns && st.snakes[k].len() >= my_len))
+        };
+        for k in 1..n {
+            if st.snakes[k].alive && !adversarial(k) {
                 moves[k] = passive_move(ctx, st, blocked, k);
             }
         }
@@ -453,48 +489,53 @@ impl<'a> Searcher<'a> {
         // them early prunes more).
         let refutation = self.recall(key).refutation[mine as usize];
         let my_target = ctx.step(st.snakes[0].head(), mine);
-        let mut options: Vec<(usize, Vec<Dir>)> = Vec::with_capacity(self.active.len());
+        let mut options = [(0usize, Replies::EMPTY); MAX_ACTIVE_WHEN_CLOSE];
+        let mut searched = 0;
         for &k in &self.active {
-            if !adversarial[k] {
+            if !adversarial(k) {
                 continue;
             }
-            let mut list: Vec<Dir> = Dir::ALL
-                .iter()
-                .copied()
-                .filter(|&d| !st.is_fatal_given(ctx, blocked, k, d))
-                .collect();
-            if list.is_empty() {
+            let mut list = Replies::EMPTY;
+            for d in Dir::ALL {
+                if !st.is_fatal_given(ctx, blocked, k, d) {
+                    list.push(d);
+                }
+            }
+            if list.len == 0 {
                 list.push(Dir::Up);
             } else if let Some(target) = my_target {
-                list.sort_by_key(|&d| {
+                // A stable sort, so equally close moves keep `Dir::ALL` order.
+                list.as_mut().sort_by_key(|&d| {
                     ctx.step(st.snakes[k].head(), d)
                         .map_or(i32::MAX, |c| ctx.distance(c, target))
                 });
             }
-            let o = options.len();
+            let o = searched;
             if refutation != NONE && refutation & BEST_REPLY_TAG == 0 && o < 4 {
                 let wanted = (refutation >> (2 * o)) & 3;
-                if let Some(at) = list.iter().position(|&d| d as u8 == wanted) {
-                    list[..=at].rotate_right(1);
+                let dirs = list.as_mut();
+                if let Some(at) = dirs.iter().position(|&d| d as u8 == wanted) {
+                    dirs[..=at].rotate_right(1);
                 }
             }
-            options.push((k, list));
+            options[searched] = (k, list);
+            searched += 1;
         }
+        let options = &mut options[..searched];
 
         if BEST_REPLY && options.len() > 1 {
             return self.best_reply(st, key, blocked, mine, moves, options, refutation, depth, ply, alpha, beta);
         }
 
-        let mut choice = vec![0usize; options.len()];
+        let mut choice = [0usize; MAX_ACTIVE_WHEN_CLOSE];
+        let choice = &mut choice[..searched];
         let mut worst = f64::INFINITY;
         let mut worst_reply = NONE;
         'replies: loop {
             for (o, (k, list)) in options.iter().enumerate() {
-                moves[*k] = list[choice[o]];
+                moves[*k] = list.dirs[choice[o]];
             }
-            let mut child = st.clone();
-            child.step(ctx, &moves);
-            let v = self.max_node(&child, depth - 1, ply + 1, alpha, beta);
+            let v = self.child(st, moves, depth, ply, alpha, beta);
             if self.aborted {
                 return 0.0;
             }
@@ -504,7 +545,7 @@ impl<'a> Searcher<'a> {
                     .iter()
                     .enumerate()
                     .take(4)
-                    .fold(0u8, |code, (o, (_, list))| code | ((list[choice[o]] as u8) << (2 * o)));
+                    .fold(0u8, |code, (o, (_, list))| code | ((list.dirs[choice[o]] as u8) << (2 * o)));
                 if worst < beta {
                     beta = worst;
                 }
@@ -519,7 +560,7 @@ impl<'a> Searcher<'a> {
                     break 'replies;
                 }
                 choice[o] += 1;
-                if choice[o] < options[o].1.len() {
+                if choice[o] < options[o].1.len as usize {
                     break;
                 }
                 choice[o] = 0;
@@ -542,8 +583,8 @@ impl<'a> Searcher<'a> {
         key: u64,
         blocked: &CellSet,
         mine: Dir,
-        mut moves: Vec<Dir>,
-        mut options: Vec<(usize, Vec<Dir>)>,
+        moves: &mut [Dir],
+        options: &mut [(usize, Replies)],
         refutation: u8,
         depth: u32,
         ply: u32,
@@ -551,7 +592,7 @@ impl<'a> Searcher<'a> {
         mut beta: f64,
     ) -> f64 {
         let ctx = self.ctx;
-        for &(k, _) in &options {
+        for &(k, _) in options.iter() {
             moves[k] = passive_move(ctx, st, blocked, k);
         }
         // Last iteration's most damaging reply first.
@@ -561,21 +602,19 @@ impl<'a> Searcher<'a> {
             if let Some(o) = options.iter().position(|&(k, _)| k == snake) {
                 options[..=o].rotate_right(1);
                 let list = &mut options[0].1;
-                if let Some(at) = list.iter().position(|&d| d as u8 == dir) {
-                    list[..=at].rotate_right(1);
+                if let Some(at) = list.as_mut().iter().position(|&d| d as u8 == dir) {
+                    list.as_mut()[..=at].rotate_right(1);
                 }
             }
         }
 
         let mut worst = f64::INFINITY;
         let mut worst_reply = NONE;
-        'replies: for (k, list) in &options {
+        'replies: for (k, list) in options.iter() {
             let predicted = moves[*k];
-            for &d in list {
+            for &d in list.as_slice() {
                 moves[*k] = d;
-                let mut child = st.clone();
-                child.step(ctx, &moves);
-                let v = self.max_node(&child, depth - 1, ply + 1, alpha, beta);
+                let v = self.child(st, moves, depth, ply, alpha, beta);
                 if self.aborted {
                     return 0.0;
                 }
@@ -594,6 +633,23 @@ impl<'a> Searcher<'a> {
         }
         self.remember(key, |r| r.refutation[mine as usize] = worst_reply);
         worst
+    }
+
+    /// The value for Cornelius of playing `moves` from `st`, searched `depth - 1`
+    /// more turns. The new position is built in a reused buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn child(&mut self, st: &State, moves: &[Dir], depth: u32, ply: u32, alpha: f64, beta: f64) -> f64 {
+        let mut child = match self.pool.pop() {
+            Some(mut spare) => {
+                spare.clone_from(st);
+                spare
+            }
+            None => st.clone(),
+        };
+        child.step(self.ctx, moves);
+        let v = self.max_node(&child, depth - 1, ply + 1, alpha, beta);
+        self.pool.push(child);
+        v
     }
 
     fn terminal(&self, st: &State, ply: u32) -> Option<f64> {
@@ -730,6 +786,12 @@ pub struct Scratch {
     waiting: std::collections::BinaryHeap<std::cmp::Reverse<(u16, Cell)>>,
     /// `territory`: the same, with the snake that found them.
     waiting_claims: std::collections::BinaryHeap<std::cmp::Reverse<(u16, Cell, i8)>>,
+    /// Bit-board versions (see [`Bits`]): squares covered by a body now,
+    occupied: u128,
+    /// the squares that empty after exactly `t` turns, at index `t`,
+    release: Vec<u128>,
+    /// and food squares.
+    food_bits: u128,
 }
 
 impl Scratch {
@@ -752,7 +814,188 @@ impl Scratch {
             owned: Vec::new(),
             waiting: std::collections::BinaryHeap::with_capacity(cells),
             waiting_claims: std::collections::BinaryHeap::with_capacity(cells),
+            occupied: 0,
+            release: Vec::new(),
+            food_bits: 0,
         }
+    }
+}
+
+/// The bit masks to score with, if this board and these rules allow them:
+/// boards of at most 128 squares without wrapping, and not in royale or
+/// constrictor (whose room counting works differently).
+fn fast_bits(ctx: &Ctx) -> Option<Bits> {
+    match ctx.bits {
+        Some(b) if !wait_for_bodies(ctx) && !ctx.rules.constrictor => Some(b),
+        _ => None,
+    }
+}
+
+/// The bit-board part of [`prepare`]; needs `free_at` filled in first.
+fn prepare_bits(st: &State, scratch: &mut Scratch) {
+    let Scratch {
+        free_at,
+        occupied,
+        release,
+        food_bits,
+        ..
+    } = scratch;
+    *occupied = 0;
+    release.clear();
+    for snake in st.snakes.iter().filter(|s| s.alive) {
+        for &c in snake.body.iter() {
+            let t = free_at[c as usize] as usize;
+            if release.len() <= t {
+                release.resize(t + 1, 0);
+            }
+            release[t] |= Bits::bit(c);
+            *occupied |= Bits::bit(c);
+        }
+    }
+    *food_bits = 0;
+    for &f in &st.food {
+        *food_bits |= Bits::bit(f);
+    }
+}
+
+/// The most snakes [`territory_bits`] handles; with more, the square by square
+/// [`territory`] is used.
+const MAX_BIT_SNAKES: usize = 8;
+
+/// [`territory`], computed with bit masks. Gives exactly the same results.
+fn territory_bits(bits: &Bits, st: &State, scratch: &mut Scratch) {
+    let n = st.snakes.len();
+    debug_assert!(n <= MAX_BIT_SNAKES);
+    // Living snakes, longest first (a stable sort, though order within a
+    // length doesn't matter).
+    let mut order = [0usize; MAX_BIT_SNAKES];
+    let mut m = 0;
+    for (k, snake) in st.snakes.iter().enumerate() {
+        if snake.alive {
+            order[m] = k;
+            m += 1;
+        }
+    }
+    let order = &mut order[..m];
+    order.sort_by(|&a, &b| st.snakes[b].len().cmp(&st.snakes[a].len()));
+    // `group[p]`: where the run of snakes as long as `order[p]` ends.
+    let mut group_end = [0usize; MAX_BIT_SNAKES];
+    for p in (0..m).rev() {
+        group_end[p] = if p + 1 < m && st.snakes[order[p + 1]].len() == st.snakes[order[p]].len() {
+            group_end[p + 1]
+        } else {
+            p + 1
+        };
+    }
+
+    let mut frontier = [0u128; MAX_BIT_SNAKES];
+    let mut reach = [0u128; MAX_BIT_SNAKES];
+    let mut plain = [0u32; MAX_BIT_SNAKES];
+    let mut hazardous = [0u32; MAX_BIT_SNAKES];
+    let mut food_turn: [Option<u16>; MAX_BIT_SNAKES] = [None; MAX_BIT_SNAKES];
+    let mut taken = 0u128;
+    for (p, &k) in order.iter().enumerate() {
+        frontier[p] = Bits::bit(st.snakes[k].head());
+        taken |= frontier[p];
+    }
+
+    let food = scratch.food_bits;
+    let mut blocked = scratch.occupied;
+    let mut turn = 0usize;
+    loop {
+        let mut any = 0u128;
+        for f in &frontier[..m] {
+            any |= f;
+        }
+        if any == 0 {
+            break;
+        }
+        turn += 1;
+        if let Some(&r) = scratch.release.get(turn) {
+            blocked &= !r;
+        }
+        let open = bits.full & !taken & !blocked;
+        for p in 0..m {
+            reach[p] = bits.expand(frontier[p]) & open;
+        }
+        // A square reached by one snake of the greatest length reaching it is
+        // that snake's; reached by two of that length, it is nobody's.
+        let mut settled = 0u128;
+        let mut p = 0;
+        while p < m {
+            let end = group_end[p];
+            let mut once = 0u128;
+            let mut twice = 0u128;
+            for &r in &reach[p..end] {
+                twice |= once & r;
+                once |= r;
+            }
+            for q in p..end {
+                let won = reach[q] & !twice & !settled;
+                frontier[q] = won;
+                if won != 0 {
+                    let h = (won & bits.hazard).count_ones();
+                    plain[q] += won.count_ones() - h;
+                    hazardous[q] += h;
+                    if food_turn[q].is_none() && won & food != 0 {
+                        food_turn[q] = Some(turn as u16);
+                    }
+                }
+            }
+            settled |= once;
+            p = end;
+        }
+        taken |= settled;
+    }
+
+    let Scratch {
+        territory,
+        territory_food,
+        ..
+    } = scratch;
+    territory.clear();
+    territory.resize(n, 0.0);
+    territory_food.clear();
+    territory_food.resize(n, None);
+    for (p, &k) in order.iter().enumerate() {
+        // Whole and quarter squares add up exactly in floating point, so this
+        // equals adding them one square at a time.
+        territory[k] = plain[p] as f64 + 0.25 * hazardous[p] as f64;
+        territory_food[k] = food_turn[p];
+    }
+}
+
+/// [`fill`], computed with bit masks. `space` is exact below `cap`; at or
+/// above it, it may be larger than `fill` would say (only whether it reaches
+/// the cap matters then).
+fn fill_bits(bits: &Bits, st: &State, k: usize, scratch: &Scratch, cap: usize) -> Fill {
+    let seen_start = Bits::bit(st.snakes[k].head());
+    let mut seen = seen_start;
+    let mut frontier = seen_start;
+    let mut blocked = scratch.occupied;
+    let mut result = Fill {
+        space: 1,
+        food: None,
+    };
+    let mut turn = 0usize;
+    loop {
+        turn += 1;
+        if let Some(&r) = scratch.release.get(turn) {
+            blocked &= !r;
+        }
+        let new = bits.expand(frontier) & !blocked & !seen;
+        if new == 0 {
+            return result;
+        }
+        seen |= new;
+        result.space += new.count_ones() as usize;
+        if result.food.is_none() && new & scratch.food_bits != 0 {
+            result.food = Some(turn as u16);
+        }
+        if result.space >= cap {
+            return result;
+        }
+        frontier = new;
     }
 }
 
@@ -783,11 +1026,29 @@ fn prepare(ctx: &Ctx, st: &State, scratch: &mut Scratch) {
 
 /// Scores a position from Cornelius's side. Cornelius is alive.
 pub fn evaluate(ctx: &Ctx, st: &State, opponents_at_root: usize, scratch: &mut Scratch) -> f64 {
+    evaluate_with(ctx, st, opponents_at_root, scratch, fast_bits(ctx))
+}
+
+/// [`evaluate`], counting room and territory with `bits` if given, or square
+/// by square if not (both give the same score).
+fn evaluate_with(ctx: &Ctx, st: &State, opponents_at_root: usize, scratch: &mut Scratch, bits: Option<Bits>) -> f64 {
+    // Bit boards count up to `MAX_BIT_SNAKES` snakes.
+    let bits = bits.filter(|_| st.snakes.len() <= MAX_BIT_SNAKES);
     prepare(ctx, st, scratch);
+    if bits.is_some() {
+        prepare_bits(st, scratch);
+    }
+    let fill = |st: &State, k: usize, scratch: &mut Scratch, cap: usize| match &bits {
+        Some(b) => fill_bits(b, st, k, scratch, cap),
+        None => fill(ctx, st, k, scratch, cap),
+    };
 
     let me = &st.snakes[0];
     let my_len = me.len() as i32;
-    territory(ctx, st, scratch);
+    match &bits {
+        Some(b) => territory_bits(b, st, scratch),
+        None => territory(ctx, st, scratch),
+    }
 
     let mut score = 0.0;
 
@@ -815,12 +1076,12 @@ pub fn evaluate(ctx: &Ctx, st: &State, opponents_at_root: usize, scratch: &mut S
     score += length_value(lead);
 
     // Room to live.
-    let mine = fill(ctx, st, 0, scratch, usize::MAX);
+    let mine = fill(st, 0, scratch, usize::MAX);
     if (mine.space as i32) < my_len {
         score += TRAPPED + 1_000.0 * mine.space as f64;
     }
     for (k, snake) in st.snakes.iter().enumerate().skip(1) {
-        if snake.alive && fill(ctx, st, k, scratch, snake.len()).space < snake.len() {
+        if snake.alive && fill(st, k, scratch, snake.len()).space < snake.len() {
             score += OPPONENT_TRAPPED;
         }
     }
@@ -1249,6 +1510,122 @@ mod tests {
             food: vec![],
         };
         assert_eq!(room(&c, &st), 3);
+    }
+
+    /// Random games: every snake makes a random move that isn't certainly
+    /// fatal, and food appears now and then. Calls `check` on every position
+    /// where snake 0 is still alive.
+    fn random_positions(ctx: &Ctx, snakes: usize, games: usize, seed: u64, mut check: impl FnMut(&State)) {
+        let mut rng = seed | 1;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let w = ctx.width;
+        let h = ctx.height;
+        let starts = [(1, 1), (w - 2, h - 2), (1, h - 2), (w - 2, 1), (w / 2, 1), (w / 2, h - 2)];
+        for _ in 0..games {
+            let mut st = State {
+                snakes: starts[..snakes]
+                    .iter()
+                    .map(|&p| snake(ctx, &[p, p, p], 100))
+                    .collect(),
+                food: vec![ctx.cell(Coord { x: w / 2, y: h / 2 }).unwrap()],
+            };
+            for _ in 0..300 {
+                if !st.snakes[0].alive {
+                    break;
+                }
+                check(&st);
+                let blocked = st.blocked();
+                let moves: Vec<Dir> = (0..st.snakes.len())
+                    .map(|k| {
+                        let safe: Vec<Dir> = Dir::ALL
+                            .iter()
+                            .copied()
+                            .filter(|&d| !st.snakes[k].alive || !st.is_fatal_given(ctx, &blocked, k, d))
+                            .collect();
+                        if safe.is_empty() {
+                            Dir::Up
+                        } else {
+                            safe[next() as usize % safe.len()]
+                        }
+                    })
+                    .collect();
+                st.step(ctx, &moves);
+                if next() % 6 == 0 {
+                    let c = (next() % ctx.cells() as u64) as Cell;
+                    if !st.blocked_next(c) && !st.food.contains(&c) {
+                        st.food.push(c);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_boards_score_exactly_like_square_by_square() {
+        let mut hazards = Vec::new();
+        for y in 0..11 {
+            for x in 0..11 {
+                if x <= 1 || y >= 9 {
+                    hazards.push(Coord { x, y });
+                }
+            }
+        }
+        let rules = Rules {
+            wrapped: false,
+            constrictor: false,
+            hazard_damage: 14,
+            royale: false,
+        };
+        let boards = [
+            Ctx::new(11, 11, rules, &[]),
+            Ctx::new(7, 7, rules, &[]),
+            Ctx::new(11, 11, rules, &hazards),
+            Ctx::new(9, 13, rules, &[]),
+        ];
+        let mut checked = 0;
+        for (b, c) in boards.iter().enumerate() {
+            let bits = fast_bits(c).expect("small boards use bit masks");
+            for snakes in [1, 2, 3, 4] {
+                random_positions(c, snakes, 30, 0x9e37_79b9 + (b * 10 + snakes) as u64, |st| {
+                    let opponents = st.alive_opponents().max(1);
+                    let mut a = Scratch::new(c.cells());
+                    let mut s = Scratch::new(c.cells());
+                    let fast = evaluate_with(c, st, opponents, &mut a, Some(bits));
+                    let slow = evaluate_with(c, st, opponents, &mut s, None);
+                    assert_eq!(fast.to_bits(), slow.to_bits(), "{fast} vs {slow} in {st:?}");
+                    assert_eq!(a.territory, s.territory);
+                    assert_eq!(a.territory_food, s.territory_food);
+                    for k in 0..st.snakes.len() {
+                        if st.snakes[k].alive {
+                            let f = fill_bits(&bits, st, k, &a, usize::MAX);
+                            let g = fill(c, st, k, &mut s, usize::MAX);
+                            assert_eq!((f.space, f.food), (g.space, g.food));
+                        }
+                    }
+                    checked += 1;
+                });
+            }
+        }
+        assert!(checked > 10_000, "only {} positions", checked);
+    }
+
+    #[test]
+    fn royale_and_wrapped_boards_count_square_by_square() {
+        assert!(fast_bits(&board_ctx(11, 11)).is_none());
+        let wrapped = Rules {
+            wrapped: true,
+            constrictor: false,
+            hazard_damage: 14,
+            royale: false,
+        };
+        assert!(fast_bits(&Ctx::new(11, 11, wrapped, &[])).is_none());
+        assert!(fast_bits(&ctx(19)).is_none());
+        assert!(fast_bits(&ctx(11)).is_some());
     }
 
     fn best(ctx: &Ctx, st: &State) -> Dir {
