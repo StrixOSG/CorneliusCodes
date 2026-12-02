@@ -311,6 +311,9 @@ struct Searcher<'a> {
     memory: Vec<Remembered>,
     /// Spare positions to copy children into, reused to save allocating.
     pool: Vec<State>,
+    /// Bit boards for predicting unsearched opponents by territory
+    /// (`territory_move`); `None` uses `passive_move`.
+    predict_bits: Option<Bits>,
 }
 
 impl<'a> Searcher<'a> {
@@ -342,6 +345,11 @@ impl<'a> Searcher<'a> {
             },
             opponents_at_root,
             active: opponents,
+            predict_bits: if PREDICT_BY_TERRITORY && !ctx.any_hazards && !ctx.rules.royale {
+                fast_bits(ctx)
+            } else {
+                None
+            },
             deadline,
             nodes: 0,
             aborted: false,
@@ -480,7 +488,10 @@ impl<'a> Searcher<'a> {
         };
         for k in 1..n {
             if st.snakes[k].alive && !adversarial(k) {
-                moves[k] = passive_move(ctx, st, blocked, k);
+                moves[k] = match self.predict_bits {
+                    Some(bits) => territory_move(ctx, &bits, st, blocked, k),
+                    None => passive_move(ctx, st, blocked, k),
+                };
             }
         }
 
@@ -663,6 +674,87 @@ impl<'a> Searcher<'a> {
         }
         None
     }
+}
+
+/// Predict unsearched opponents by the territory each move wins them
+/// (`territory_move`) instead of by `passive_move`.
+const PREDICT_BY_TERRITORY: bool = true;
+/// In `territory_move`: a square next to the head of a snake at least as long.
+const PREDICT_HEAD_RISK: i32 = 1_000;
+/// In `territory_move`: a hungry snake's move closer to food, in squares.
+const PREDICT_FOOD: i32 = 5;
+
+/// How an opponent that isn't being searched moves, like a snake that plays
+/// for space: the safe move that wins it the most territory (squares it
+/// reaches before every other head), avoiding squares next to heads that could
+/// beat it, and leaning towards food when hungry. `passive_move` ("head for
+/// food, keep some room") let opponents wander off while the real ones were
+/// cutting Cornelius off.
+fn territory_move(ctx: &Ctx, bits: &Bits, st: &State, blocked: &CellSet, k: usize) -> Dir {
+    let snake = &st.snakes[k];
+    let longest_other = st
+        .snakes
+        .iter()
+        .enumerate()
+        .filter(|&(j, s)| j != k && s.alive)
+        .map(|(_, s)| s.len())
+        .max()
+        .unwrap_or(0);
+    let hungry = snake.health < 50 || snake.len() <= longest_other + 1;
+    let food_distance = |from: Cell| st.food.iter().map(|&f| ctx.distance(from, f)).min().unwrap_or(0);
+    let here = food_distance(snake.head());
+
+    // Everyone else's heads race from where they are now. The squares bodies
+    // will still cover next turn, plus this snake's old head, are walls.
+    let mut others = 0u128;
+    for (j, other) in st.snakes.iter().enumerate() {
+        if j != k && other.alive {
+            others |= Bits::bit(other.head());
+        }
+    }
+    let walls = blocked.low128() | Bits::bit(snake.head());
+
+    let mut best = Dir::Up;
+    let mut best_score = i32::MIN;
+    for d in Dir::ALL {
+        if st.is_fatal_given(ctx, blocked, k, d) {
+            continue;
+        }
+        let target = match ctx.step(snake.head(), d) {
+            Some(t) => t,
+            None => continue,
+        };
+        // Two-sided race: this snake from `target` against all other heads.
+        // Squares both reach on the same turn are nobody's.
+        let mut mine = Bits::bit(target);
+        let mut theirs = others & !mine;
+        let mut taken = mine | theirs;
+        let mut won = 0i32;
+        while mine != 0 {
+            let open = bits.full & !taken & !walls;
+            let a = bits.expand(mine) & open;
+            let b = bits.expand(theirs) & open;
+            let tie = a & b;
+            mine = a & !tie;
+            theirs = b & !tie;
+            taken |= a | b;
+            won += mine.count_ones() as i32;
+        }
+        let mut score = won;
+        for (j, other) in st.snakes.iter().enumerate() {
+            if j != k && other.alive && other.len() >= snake.len() && ctx.distance(other.head(), target) == 1 {
+                score -= PREDICT_HEAD_RISK;
+            }
+        }
+        if hungry && !st.food.is_empty() && food_distance(target) < here {
+            score += PREDICT_FOOD;
+        }
+        if score > best_score {
+            best_score = score;
+            best = d;
+        }
+    }
+    best
 }
 
 /// How an opponent that isn't being searched moves: somewhere safe and roomy,

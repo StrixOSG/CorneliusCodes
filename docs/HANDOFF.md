@@ -14,8 +14,12 @@ this repo. Read this before changing the snake's logic.
   dans-battlesnake, all day breakfast, Winter CMS. Priorities: **Standard (4-snake)
   and duels**. Royale and Constrictor don't matter for it; the owner doesn't want
   ladder-only optimisation unless it comes naturally.
-- Live version: **`d009e65` search** (re-deployed ~20:55 UTC by reverting `4619d79`; see item 0
-  of "Most promising next work"). Head `top-hat`, tail
+- Live version: **`d009e65` search + territory-based opponent prediction** (`territory_move`,
+  shipped ~22:15 UTC). Same-game test vs `d009e65` with snork Tree + Flood, 200 ms each,
+  seeds 77 + 303: **14/40 wins, avg place 2.23 vs 6/40, 3.00**; sealed-in deaths ~t285 vs
+  ~t195. No live record yet at ship time: compare its live 4-snake results with `d009e65`
+  (16/30) and revert (`PREDICT_BY_TERRITORY = false`) if clearly worse. This same-game
+  snork lineup (`search@200,<baseline>,snork Tree,snork Flood`) is the best local test found. Head `top-hat`, tail
   `coffee` (IDs verified on arena.battlesnake.com/customizations).
 
 ## Architecture (all in this repo)

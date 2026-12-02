@@ -276,6 +276,11 @@ impl CellSet {
     pub fn insert(&mut self, c: Cell) {
         self.0[(c >> 6) as usize] |= 1 << (c & 63);
     }
+
+    /// The first 128 cells as one bit mask (for boards that fit in [`Bits`]).
+    pub fn low128(&self) -> u128 {
+        self.0[0] as u128 | (self.0.get(1).copied().unwrap_or(0) as u128) << 64
+    }
 }
 
 impl Default for CellSet {
