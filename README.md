@@ -31,8 +31,9 @@ scores below any move that doesn't, however much food or territory it wins. Leng
 only tips the balance between safe moves. Behind or level, Cornelius values food
 highly; more than two segments ahead, they mostly stop eating and play for space.
 
-Cornelius thinks for the game's timeout minus 200 ms (300 ms of a 500 ms turn),
-leaving room for the network. Set `CORNELIUS_RESERVE_MS` to keep back more or less.
+Cornelius thinks for the game's timeout minus 300 ms (200 ms of a 500 ms turn),
+leaving room for the network and a busy server. Set `CORNELIUS_RESERVE_MS` to keep
+back more or less; if the dashboard shows timeouts, keep back more.
 
 ## Running Tests
 

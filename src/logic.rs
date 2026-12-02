@@ -34,8 +34,9 @@ use crate::{Battlesnake, Board, Coord, Game};
 
 /// Time kept back from the game's timeout for the network round trip and
 /// for the server being busy, in milliseconds. Override with
-/// `CORNELIUS_RESERVE_MS`.
-const DEFAULT_RESERVE_MS: u64 = 200;
+/// `CORNELIUS_RESERVE_MS`. With 200, live replies reached about 450 ms of the
+/// 500 ms timeout, too close for comfort.
+const DEFAULT_RESERVE_MS: u64 = 300;
 /// Never think for less than this, however short the timeout.
 const MIN_BUDGET_MS: u64 = 20;
 
@@ -679,7 +680,7 @@ mod tests {
 
     #[test]
     fn budget_leaves_room_for_the_network() {
-        assert_eq!(move_budget(500), Duration::from_millis(300));
+        assert_eq!(move_budget(500), Duration::from_millis(200));
         assert_eq!(move_budget(100), Duration::from_millis(MIN_BUDGET_MS));
     }
 
