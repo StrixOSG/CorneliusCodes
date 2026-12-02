@@ -31,7 +31,7 @@ scores below any move that doesn't, however much food or territory it wins. Leng
 only tips the balance between safe moves. Behind or level, Cornelius values food
 highly; more than two segments ahead, they mostly stop eating and play for space.
 
-Cornelius thinks for the game's timeout minus 300 ms (200 ms of a 500 ms turn),
+Cornelius thinks for the game's timeout minus 350 ms (150 ms of a 500 ms turn),
 leaving room for the network and a busy server. Set `CORNELIUS_RESERVE_MS` to keep
 back more or less; if the dashboard shows timeouts, keep back more.
 
@@ -66,6 +66,18 @@ Players:
 game so batches finish quickly); `search@150` gives one player its own budget.
 Keep `--threads` at or below half your CPU cores, or moves run over their budget.
 `--trace` prints the board each time `search` is eliminated.
+
+## Replaying a real game
+
+`examples/replay.rs` loads a game from the Battlesnake engine's public API and shows,
+turn by turn, the board, the move a snake made and what Cornelius's search thinks of
+that position now. Use it to find where a lost game went wrong (download steps are at
+the top of the file):
+
+```bash
+cargo run --release --example replay -- game.json frames.json strixcore 0 425 --brief
+cargo run --release --example replay -- game.json frames.json strixcore 140 150
+```
 
 ## Benchmark
 

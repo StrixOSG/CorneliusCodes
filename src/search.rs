@@ -566,6 +566,10 @@ fn length_value(lead: i32) -> f64 {
 
 /// How much each square of distance to the nearest food costs. `spare` is the
 /// health Cornelius would have left on arriving at the nearest food.
+///
+/// Chasing food harder the further behind Cornelius is was tried (1.5 per
+/// square rising to 5 at five behind) and lost clearly in the arena: 35% wins
+/// against 57.5% for this version in the same games.
 fn appetite(lead: i32, spare: i32) -> f64 {
     let mut appetite: f64 = match lead {
         i32::MIN..=0 => 1.5,
